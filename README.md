@@ -49,9 +49,28 @@ youtube-feedback plan --config examples/product.json --transcripts out/plan.tran
 
 Set the repository's Actions secrets `APIFY_TOKEN` and `OPENAI_API_KEY`. You can also set the Actions variable `OPENAI_MODEL` to choose a model.
 
-Open **Actions → Collect YouTube reviews → Run workflow**. Select a product configuration from `examples/` and set a total video cap. The defaults are Obsidian and ten videos. Download the resulting plan JSON from the run's **reviews-backlog** artifact. Jira creation uses the separate `apply` command below.
+Open **Actions → Collect YouTube reviews → Run workflow**. Select a product configuration from `examples/` and set a total video cap. The defaults are Obsidian and ten videos. Download the plan JSON from the run's **reviews-backlog** artifact. Publish findings from that plan in a separate interactive session.
 
-## Create Jira issues
+## Publish one finding through Atlassian Rovo MCP
+
+Register the official Atlassian Rovo MCP server in Codex once and complete the Atlassian OAuth sign-in when prompted. If you need to sign in separately, run `codex mcp login atlassian`. See the [Atlassian setup guide](https://developer.atlassian.com/cloud/rovo-mcp/guides/getting-started/).
+
+```sh
+codex mcp add atlassian --url https://mcp.atlassian.com/v2/mcp
+```
+
+List the findings, then pick a finding number and your Jira project and issue type:
+
+```sh
+youtube-feedback jira-mcp --plan out/plan.json --list
+youtube-feedback jira-mcp --plan out/plan.json --finding 1 --project DEMO --issue-type Bug --codex
+```
+
+For a plan with one finding, you can omit `--finding`. To select a Jira site explicitly, pass `--site https://example.atlassian.net`. Omit `--codex` to print the prompt and paste it into another interactive client connected to Atlassian Rovo MCP.
+
+The client reads the create fields for the selected project and issue type. It asks for any missing required values and shows the draft with timestamped evidence links. Approve the draft in the session to create one issue and get its Jira key. Jira access comes from the connected Atlassian account.
+
+## Create Jira issues via REST in a configured project
 
 Review the saved plan. Export `JIRA_BASE_URL` (your `https://example.atlassian.net` site), `JIRA_PROJECT_KEY`, `JIRA_ISSUE_TYPE_ID`, `JIRA_EMAIL`, and `JIRA_API_TOKEN`. Use a test project and an issue type that allows the description and labels fields on creation.
 

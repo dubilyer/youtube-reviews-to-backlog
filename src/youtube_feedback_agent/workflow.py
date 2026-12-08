@@ -137,7 +137,7 @@ def build_plan(product, rows, extractor, source):
 
 def validate_plan(plan):
     if plan.get("schema_version") != 1 or plan.get("source") not in {"apify", "transcripts"}:
-        raise ValueError("Apply requires a v1 plan produced from real transcript input.")
+        raise ValueError("Jira publication requires a v1 plan produced from real transcript input.")
     product = clean_text(plan.get("product"), "product", 150)
     seen = set()
     for item in plan["findings"]:

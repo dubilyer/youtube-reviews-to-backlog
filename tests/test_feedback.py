@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
@@ -37,6 +39,9 @@ class FeedbackTests(unittest.TestCase):
             with patch("youtube_feedback_agent.cli.JiraClient") as jira_client:
                 self.assertEqual(main(["apply", "--plan", str(path)]), 1)
                 jira_client.assert_not_called()
+            with redirect_stderr(StringIO()) as output:
+                self.assertEqual(main(["jira-mcp", "--plan", str(path), "--list"]), 1)
+            self.assertIn("real transcript input", output.getvalue())
 
     def test_rejects_reference_to_segment_outside_transcript(self):
         fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
@@ -161,3 +166,49 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ApiError, "timeout"):
             list(apply_plan(sample_plan(), jira))
         jira.create.assert_called_once()
+
+    def test_jira_mcp_lists_findings_and_requires_a_selection(self):
+        plan = sample_plan()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "plan.json"
+            path.write_text(json.dumps(plan), encoding="utf-8")
+            args = ["jira-mcp", "--plan", str(path)]
+
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(main([*args, "--list"]), 0)
+            self.assertEqual(output.getvalue().splitlines(), [
+                f"{number}. [{finding['kind']}] {finding['title']}"
+                for number, finding in enumerate(plan["findings"], start=1)
+            ])
+            with redirect_stderr(StringIO()) as output:
+                self.assertEqual(main(args), 1)
+            self.assertIn("--finding", output.getvalue())
+
+    @patch("youtube_feedback_agent.cli.subprocess.run")
+    @patch("youtube_feedback_agent.cli.shutil.which", return_value="/bin/codex")
+    def test_jira_mcp_opens_codex_with_only_the_selected_finding(self, _which, run):
+        plan = sample_plan()
+        finding = plan["findings"][1]
+        site = "https://example.atlassian.net"
+        run.return_value.returncode = 7
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "plan.json"
+            path.write_text(json.dumps(plan), encoding="utf-8")
+            code = main(["jira-mcp", "--plan", str(path), "--finding", "2", "--project", "DEMO",
+                         "--issue-type", "Feature Request", "--site", site, "--codex"])
+
+        self.assertEqual(code, 7)
+        run.assert_called_once()
+        executable, allowlist_flag, allowlist_config, approval_flag, approval_config, prompt = run.call_args.args[0]
+        self.assertEqual(executable, "/bin/codex")
+        self.assertEqual((allowlist_flag, approval_flag), ("-c", "-c"))
+        self.assertIn('"executeRead"', allowlist_config)
+        self.assertNotIn('"executeWrite"', allowlist_config)
+        self.assertIn('createJiraIssue.approval_mode="prompt"', approval_config)
+        data = json.loads(prompt.split("```json\n")[1].split("\n```")[0])
+        self.assertEqual(data["destination"], {"site": site, "project": "DEMO",
+                                               "issue_type": "Feature Request"})
+        self.assertEqual(data["finding"]["title"], finding["title"])
+        self.assertEqual(data["finding"]["evidence"][0]["url"], finding["evidence"][0]["url"])
+        self.assertNotIn(plan["findings"][0]["title"], prompt)
+        self.assertIn("Wait for explicit approval in a new user message", prompt)

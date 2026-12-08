@@ -1,6 +1,8 @@
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -8,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from .apify_source import fetch_reviews
 from .extract import OpenAIExtractor
 from .jira import JiraClient, apply_plan
+from .jira_mcp import JIRA_MCP_TOOLS, build_jira_mcp_prompt
 from .workflow import build_plan, clean_text, validate_plan
 
 
@@ -96,11 +99,16 @@ def plan_command(args):
           f"Saved {len(plan['findings'])} finding(s) to {args.out}.")
 
 
-def apply_command(args):
-    plan = read_json(args.plan)
+def read_publishable_plan(path):
+    plan = read_json(path)
     if not isinstance(plan, dict):
         raise ValueError("The saved plan must be a JSON object.")
     validate_plan(plan)
+    return plan
+
+
+def apply_command(args):
+    plan = read_publishable_plan(args.plan)
     if not plan["findings"]:
         print("The plan contains no findings.")
         return
@@ -108,6 +116,45 @@ def apply_command(args):
                       env("JIRA_EMAIL"), env("JIRA_API_TOKEN"))
     for key in apply_plan(plan, jira):
         print(f"created: {key}", flush=True)
+
+
+def jira_mcp_command(args):
+    plan = read_publishable_plan(args.plan)
+    findings = plan["findings"]
+    if not findings:
+        print("The plan contains no findings.")
+        return
+    if args.list:
+        for number, finding in enumerate(findings, start=1):
+            print(f"{number}. [{finding['kind']}] {finding['title']}")
+        return
+
+    number = args.finding
+    if number is None:
+        if len(findings) != 1:
+            raise ValueError("Choose one finding with --finding. Use --list to see the choices.")
+        number = 1
+    if not 1 <= number <= len(findings):
+        raise ValueError(f"--finding must be between 1 and {len(findings)}.")
+    if not args.project or not args.project.strip() or not args.issue_type or not args.issue_type.strip():
+        raise ValueError("Specify --project and --issue-type for the Jira draft.")
+
+    prompt = build_jira_mcp_prompt(
+        plan["product"], findings[number - 1], args.project.strip(), args.issue_type.strip(), args.site,
+    )
+    if not args.codex:
+        print(prompt)
+        return
+
+    codex = shutil.which("codex")
+    if codex is None:
+        raise RuntimeError("The Codex CLI was not found. Install it or omit --codex to print the handoff.")
+    return subprocess.run([
+        codex,
+        "-c", f"mcp_servers.atlassian.enabled_tools={json.dumps(JIRA_MCP_TOOLS)}",
+        "-c", 'mcp_servers.atlassian.tools.createJiraIssue.approval_mode="prompt"',
+        prompt,
+    ], check=False).returncode
 
 
 def main(argv=None):
@@ -126,13 +173,24 @@ def main(argv=None):
     apply.add_argument("--plan", type=Path, default=Path("out/plan.json"))
     apply.set_defaults(handler=apply_command)
 
+    jira_mcp = commands.add_parser("jira-mcp", help="Prepare one Jira issue through Atlassian Rovo MCP.")
+    jira_mcp.add_argument("--plan", type=Path, default=Path("out/plan.json"))
+    selection = jira_mcp.add_mutually_exclusive_group()
+    selection.add_argument("--list", action="store_true", help="List finding numbers and titles.")
+    selection.add_argument("--finding", type=int, help="Finding number from --list, starting at 1.")
+    jira_mcp.add_argument("--project", help="Destination Jira project key.")
+    jira_mcp.add_argument("--issue-type", help="Destination Jira issue type name or ID.")
+    jira_mcp.add_argument("--site", help="Destination Jira Cloud URL if you have access to multiple sites.")
+    jira_mcp.add_argument("--codex", action="store_true",
+                          help="Open Codex with the handoff instead of printing it.")
+    jira_mcp.set_defaults(handler=jira_mcp_command)
+
     args = parser.parse_args(argv)
     try:
-        args.handler(args)
+        return args.handler(args) or 0
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
