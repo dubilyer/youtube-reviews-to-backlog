@@ -1,0 +1,59 @@
+name: Collect YouTube reviews
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: Product configuration under examples/
+        type: string
+        required: true
+        default: examples/obsidian.json
+      max_videos:
+        description: Maximum number of videos across all searches
+        type: number
+        required: true
+        default: 10
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Collect reviews and build the backlog
+        shell: bash
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          REVIEW_CONFIG: ${{ inputs.config }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+          PYTHONPATH: src
+        run: |
+          if [[ ! "$REVIEW_CONFIG" =~ ^examples/[A-Za-z0-9_-]+\.json$ ]]; then
+            echo "::error::Choose a JSON product configuration under examples/."
+            exit 1
+          fi
+          python -m youtube_feedback_agent.cli plan \
+            --config "$REVIEW_CONFIG" \
+            --max-videos "$MAX_VIDEOS" \
+            --out out/reviews-backlog.json
+
+      - name: Upload the backlog
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviews-backlog
+          path: out/reviews-backlog.json
+          if-no-files-found: error

@@ -1,0 +1,54 @@
+{
+  "rows": [
+    {
+      "videoId": "demoVideo01",
+      "title": "Example Notes on a work trip",
+      "status": "ok",
+      "segments": [
+        {"start": 28.4, "text": "I tried to export my project offline on the train. The export failed and the app didn't tell me why."},
+        {"start": 75.1, "text": "I wish I could export all the notes in a folder as one PDF. I have to download them individually."}
+      ]
+    },
+    {
+      "videoId": "demoVideo02",
+      "title": "Example Notes after two weeks",
+      "status": "ok",
+      "segments": [
+        {"start": 113.2, "text": "I hit export with airplane mode on. The app showed an error with no explanation and didn't create the file."}
+      ]
+    },
+    {
+      "videoId": "demoVideo03",
+      "status": "error",
+      "error": {"code": "NO_CAPTIONS"}
+    }
+  ],
+  "extractions": {
+    "demoVideo01": [
+      {
+        "kind": "complaint",
+        "title": "Export fails offline without a useful error",
+        "scenario": "Export a project while travelling without an internet connection.",
+        "observation": "The export failed and the reviewer could not tell why.",
+        "evidence_ids": [0]
+      },
+      {
+        "kind": "feature_request",
+        "title": "Export an entire folder as one PDF",
+        "scenario": "Share all the notes in a project folder together.",
+        "observation": "The reviewer asked to export the folder as a single PDF.",
+        "evidence_ids": [1]
+      }
+    ],
+    "demoVideo02": [
+      {
+        "kind": "complaint",
+        "title": "Airplane mode breaks exports without explaining the failure",
+        "scenario": "Export notes with airplane mode enabled.",
+        "observation": "The export did not produce a file, and the error gave no explanation.",
+        "evidence_ids": [0]
+      }
+    ]
+  },
+  "groups": [[0, 2], [1]]
+}

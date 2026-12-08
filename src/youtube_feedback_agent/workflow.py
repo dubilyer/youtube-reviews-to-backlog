@@ -1,0 +1,161 @@
+import hashlib
+import json
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
+KINDS = {"complaint", "feature_request"}
+
+
+def segment_batches(segments):
+    batch = []
+    size = 0
+    for index, item in enumerate(segments):
+        text = item["text"].strip()
+        if not text:
+            continue
+        start = item["start"]
+        if type(start) not in {float, int} or not math.isfinite(start) or start < 0:
+            raise ValueError(f"Invalid start time in transcript segment {index}.")
+        if batch and size + len(text) > 24000:
+            yield batch
+            batch = []
+            size = 0
+        batch.append({"id": index, "start": start, "text": text})
+        size += len(text)
+    if batch:
+        yield batch
+
+
+def clean_text(value, field, limit):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Missing or invalid {field}.")
+    return " ".join(value.split())[:limit].rstrip()
+
+
+def finding_id(product, item):
+    anchors = sorted((source["video_id"], source["segment_id"]) for source in item["evidence"])
+    identity = [product.casefold(), item["kind"], item["title"].casefold(), anchors]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:24]
+
+
+def evidence_url(source):
+    return f"https://www.youtube.com/watch?v={source['video_id']}&t={int(source['start_seconds'])}s"
+
+
+def one_source_per_video(evidence):
+    sources = {}
+    for source in sorted(evidence, key=lambda item: (item["video_id"], item["start_seconds"], item["segment_id"])):
+        sources.setdefault(source["video_id"], source)
+    return list(sources.values())
+
+
+def normalize_finding(item, video_id, title, segments):
+    ids = item["evidence_ids"]
+    if item["kind"] not in KINDS or not ids:
+        raise ValueError(f"Finding in {video_id} is missing a supported kind or evidence.")
+    if any(type(index) is not int or index not in segments for index in ids):
+        raise ValueError(f"Finding in {video_id} refers to an unknown transcript segment.")
+    evidence = []
+    for index in sorted(set(ids)):
+        source = {"video_id": video_id, "video_title": title, "segment_id": index,
+                  "start_seconds": segments[index]["start"]}
+        evidence.append({**source, "url": evidence_url(source)})
+    return {
+        "kind": item["kind"],
+        "title": clean_text(item["title"], "title", 160),
+        "scenario": clean_text(item["scenario"], "scenario", 600),
+        "observation": clean_text(item["observation"], "observation", 900),
+        "evidence": evidence,
+    }
+
+
+def merge_findings(product, findings, groups):
+    if any(not isinstance(group, list) or not group for group in groups):
+        raise ValueError("Every feedback group must contain at least one finding.")
+    indices = [index for group in groups for index in group]
+    if any(type(index) is not int for index in indices) or sorted(indices) != list(range(len(findings))):
+        raise ValueError("Feedback groups must contain every finding exactly once.")
+    merged = {}
+    for group in groups:
+        by_kind = {}
+        for index in sorted(group):
+            finding = findings[index]
+            by_kind.setdefault(finding["kind"], []).append(finding)
+        for members in by_kind.values():
+            evidence = one_source_per_video(source for item in members for source in item["evidence"])
+            item = {**members[0], "evidence": evidence}
+            item["id"] = finding_id(product, item)
+            merged[item["id"]] = item
+    return list(merged.values())
+
+
+def build_plan(product, rows, extractor, source):
+    videos = []
+    skipped = []
+    seen = set()
+    for row in rows:
+        video_id = row.get("videoId")
+        if row.get("status") != "ok" or not row.get("segments"):
+            error = row.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            skipped.append({"input": video_id or row.get("input"), "reason": code or "NO_SEGMENTS"})
+            continue
+        if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
+            raise ValueError("A successful transcript row is missing a valid video ID.")
+        if video_id in seen:
+            continue
+        title = clean_text(row.get("title") or video_id, "video title", 250)
+        batches = list(segment_batches(row["segments"]))
+        if not batches:
+            skipped.append({"input": video_id, "reason": "NO_SEGMENTS"})
+            continue
+        seen.add(video_id)
+        videos.append((video_id, title, batches))
+
+    def analyze_transcript(video):
+        video_id, title, batches = video
+        findings = []
+        for batch in batches:
+            segments = {item["id"]: item for item in batch}
+            for item in extractor.extract(product, video_id, title, batch):
+                findings.append(normalize_finding(item, video_id, title, segments))
+        return findings
+
+    # Keep input order for the finding IDs sent to the grouping pass.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        findings = [item for result in pool.map(analyze_transcript, videos) for item in result]
+    groups = [[index] for index in range(len(findings))]
+    if len(findings) > 1:
+        groups = extractor.group(findings)
+    return {"schema_version": 1, "product": product, "source": source,
+            "videos_analyzed": len(seen), "skipped": skipped,
+            "findings": merge_findings(product, findings, groups)}
+
+
+def validate_plan(plan):
+    if plan.get("schema_version") != 1 or plan.get("source") not in {"apify", "transcripts"}:
+        raise ValueError("Apply requires a v1 plan produced from real transcript input.")
+    product = clean_text(plan.get("product"), "product", 150)
+    seen = set()
+    for item in plan["findings"]:
+        if item["kind"] not in KINDS or not item["evidence"]:
+            raise ValueError("Every issue needs a supported kind and source evidence.")
+        for field, limit in (("title", 160), ("scenario", 600), ("observation", 900)):
+            if clean_text(item.get(field), field, limit) != item[field]:
+                raise ValueError(f"Invalid {field} in saved plan.")
+        for source in item["evidence"]:
+            if not VIDEO_ID.fullmatch(source["video_id"]):
+                raise ValueError("Invalid evidence video ID.")
+            clean_text(source["video_title"], "video title", 250)
+            seconds = source["start_seconds"]
+            if (type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0
+                    or type(source["segment_id"]) is not int or source["segment_id"] < 0):
+                raise ValueError("Invalid evidence location.")
+            if source.get("url") != evidence_url(source):
+                raise ValueError("Evidence link does not match the source location.")
+        if item["id"] != finding_id(product, item) or item["id"] in seen:
+            raise ValueError("Finding ID does not match the saved plan or is duplicated.")
+        seen.add(item["id"])

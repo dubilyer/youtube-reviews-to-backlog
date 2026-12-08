@@ -1,0 +1,23 @@
+# OASF Record 1.1.0: https://docs.agntcy.org/oasf/agent-record-guide/
+name: YouTube Feedback Agent
+version: "0.1.0-draft.1"
+schema_version: "1.1.0"
+description: >-
+  Planned Python CLI for product teams. It finds public YouTube reviews with
+  Apify, extracts actionable complaints and feature requests from their
+  transcripts, and prepares Jira issues with timestamped links to the evidence.
+  The plan command saves the proposed issues, and the apply command submits
+  that plan to the configured Jira project for triage.
+authors:
+  - Eduard Dubilyer
+created_at: "2026-12-08T08:03:30Z"
+annotations:
+  status: planned
+skills:
+  - id: 10106
+    name: language_processing/language_understanding/text_feature_extraction
+  - id: 10302
+    name: language_processing/language_generation/summarization
+domains:
+  - id: 1904
+    name: research_and_development/product_development

@@ -1,0 +1,11 @@
+{
+  "product": "Obsidian note-taking app",
+  "search_queries": [
+    "obsidian review",
+    "why I left obsidian",
+    "obsidian problems",
+    "obsidian vs notion"
+  ],
+  "max_videos_per_query": 5,
+  "languages": ["en"]
+}

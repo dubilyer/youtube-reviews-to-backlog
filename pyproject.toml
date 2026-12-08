@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "youtube-feedback-agent"
+version = "0.1.0"
+description = "Turn feedback in YouTube reviews into Jira issues for triage."
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+youtube-feedback = "youtube_feedback_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

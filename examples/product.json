@@ -1,0 +1,6 @@
+{
+  "product": "Example Notes",
+  "search_queries": ["Example Notes app review", "Example Notes app long-term review"],
+  "max_videos_per_query": 5,
+  "languages": ["en"]
+}

@@ -1,0 +1,9 @@
+{
+  "product": "Grok Build desktop app (formerly Cursor)",
+  "search_queries": [
+    "Grok Build Cursor agents window hands-on review",
+    "Cursor AI editor long agent sessions context review"
+  ],
+  "max_videos_per_query": 3,
+  "languages": ["en"]
+}
