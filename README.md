@@ -1,6 +1,8 @@
 # YouTube Feedback Agent
 
-Find product complaints and feature requests in YouTube reviews, then prepare Jira issues for triage. Each issue includes a timestamped link to the relevant part of the review.
+Find reported bugs, complaints, and feature requests in YouTube reviews, then prepare Jira issues for triage. Each issue links to the evidence and shows how many analyzed reviews mentioned the finding.
+
+I built and maintain the [Bulk YouTube Transcript Scraper](https://apify.com/dubilyer/bulk-youtube-transcripts) that powers this workflow. Try the [YouTube playlist transcript task](https://apify.com/dubilyer/bulk-youtube-transcripts/examples/youtube-playlist-transcripts) in Apify. The companion article is in draft.
 
 ## Try it locally
 
@@ -19,7 +21,7 @@ python -m pip install -e .
 youtube-feedback plan --config examples/product.json --demo examples/demo.json
 ```
 
-Open `out/plan.json` to see an offline export complaint backed by two reviews and a separate PDF export request. The demo uses synthetic transcripts and recorded model responses. Its video IDs are placeholders. Demo plans are for inspection and cannot be applied to Jira.
+Open `out/plan.json` to see a reported offline export bug backed by two reviews and a separate PDF export request. The demo uses synthetic transcripts and recorded model responses. Its video IDs are placeholders. Demo plans are for inspection.
 
 ## Analyze real reviews
 
@@ -37,7 +39,13 @@ For a small live test, cap the total number of videos sent for transcript extrac
 youtube-feedback plan --config examples/product.json --max-videos 3
 ```
 
-The cap covers all search queries in that run. When several queries share a cap below their combined limit, the CLI first uses the Actor's `listOnly` mode to find captioned videos. It then requests transcripts for up to the specified number of distinct video IDs. The Actor charges for successful transcripts and lists a small per-run start fee.
+With `--max-videos`, the CLI uses the Actor's `listOnly` mode to find videos with captions in a configured language. It takes turns across search queries and requests up to the cap in distinct video IDs. Discovery rows are free, with a small Actor start fee per run. At the base rate of $1.90 per 1,000 successful transcripts, 20 cost about $0.04 before OpenAI charges. [Apify pricing](https://apify.com/dubilyer/bulk-youtube-transcripts/pricing)
+
+Findings are ranked by the number of distinct videos that mention them. Reported defects are classified as `bug`, UX or pricing dissatisfaction as `complaint`, and requests for a change as `feature_request`. Use these categories to pick findings for QA or product triage.
+
+The [Obsidian configuration](examples/obsidian.json) is the working example. The [Cursor and Grok Build comparison](examples/cursor-grok-build.json) is experimental and can return unrelated videos.
+
+Run the Obsidian review search in one click with the [Apify example task](https://apify.com/dubilyer/bulk-youtube-transcripts/examples/youtube-reviews-for-product-feedback).
 
 Reuse the same transcripts when editing the prompt or comparing models:
 
@@ -78,7 +86,11 @@ Review the saved plan. Export `JIRA_BASE_URL` (your `https://example.atlassian.n
 youtube-feedback apply --plan out/plan.json
 ```
 
-Run `apply` once for the reviewed plan. It prints each newly created Jira issue key. A second application creates new issues for the same findings. After a partial failure, check which issues Jira received before submitting the remaining findings.
+Each new issue gets a `yf-<finding_id>` label. Rerunning `apply` on the same plan reuses recorded issue keys and searches the configured Jira project by label before creating an issue. The Jira account needs permission to browse and create issues in the project.
+
+Keep the local `.jira-publications.sqlite3` journal alongside your plans. It records each create attempt before submission and protects concurrent runs that share the journal. If Jira cannot confirm an attempt, the command stops for review. After confirming the issue is absent and all other apply runs have stopped, retry that finding with `--retry-unconfirmed <finding_id>`.
+
+Reuse the same reviewed plan to resume publication. A new analysis can assign a different ID if the finding or its evidence changes. Issues created before this change need the corresponding label to be found by JQL.
 
 ## Run the tests
 

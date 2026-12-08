@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ from .apify_source import fetch_reviews
 from .extract import OpenAIExtractor
 from .jira import JiraClient, apply_plan
 from .jira_mcp import JIRA_MCP_TOOLS, build_jira_mcp_prompt
-from .workflow import build_plan, clean_text, validate_plan
+from .workflow import build_plan, clean_text, mention_count, validate_plan
 
 
 class DemoExtractor:
@@ -19,7 +20,10 @@ class DemoExtractor:
         self.fixture = fixture
 
     def extract(self, product, video_id, title, segments):
-        return self.fixture["extractions"][video_id]
+        findings = self.fixture["extractions"].get(video_id)
+        if not isinstance(findings, list):
+            raise ValueError(f"The demo fixture must provide a findings array for {video_id}.")
+        return findings
 
     def group(self, findings):
         return self.fixture["groups"]
@@ -62,6 +66,7 @@ def load_config(path):
             not isinstance(value, str) or not value.strip() for value in values
         ):
             raise ValueError(f"{key} must be a nonempty list of strings.")
+        config[key] = [value.strip() for value in values]
     limit = config["max_videos_per_query"]
     if type(limit) is not int or limit < 1 or limit * len(config["search_queries"]) > 50:
         raise ValueError("The maximum across all search queries must be between 1 and 50 videos.")
@@ -77,6 +82,9 @@ def plan_command(args):
             raise ValueError("--max-videos applies to live Apify searches only.")
     if args.demo:
         fixture = read_json(args.demo)
+        if (not isinstance(fixture, dict) or not isinstance(fixture.get("rows"), list)
+                or not isinstance(fixture.get("extractions"), dict) or not isinstance(fixture.get("groups"), list)):
+            raise ValueError("The demo fixture must contain rows, extractions, and groups.")
         rows, extractor, source = fixture["rows"], DemoExtractor(fixture), "demo"
     else:
         extractor = OpenAIExtractor(env("OPENAI_API_KEY"), os.environ.get("OPENAI_MODEL") or "gpt-4.1-mini")
@@ -101,8 +109,6 @@ def plan_command(args):
 
 def read_publishable_plan(path):
     plan = read_json(path)
-    if not isinstance(plan, dict):
-        raise ValueError("The saved plan must be a JSON object.")
     validate_plan(plan)
     return plan
 
@@ -114,8 +120,9 @@ def apply_command(args):
         return
     jira = JiraClient(env("JIRA_BASE_URL"), env("JIRA_PROJECT_KEY"), env("JIRA_ISSUE_TYPE_ID"),
                       env("JIRA_EMAIL"), env("JIRA_API_TOKEN"))
-    for key in apply_plan(plan, jira):
-        print(f"created: {key}", flush=True)
+    state_path = args.plan.resolve().parent / ".jira-publications.sqlite3"
+    for key in apply_plan(plan, jira, state_path=state_path, retry_unconfirmed=args.retry_unconfirmed):
+        print(f"jira: {key}", flush=True)
 
 
 def jira_mcp_command(args):
@@ -126,7 +133,8 @@ def jira_mcp_command(args):
         return
     if args.list:
         for number, finding in enumerate(findings, start=1):
-            print(f"{number}. [{finding['kind']}] {finding['title']}")
+            print(f"{number}. [{finding['kind']}] {finding['title']} "
+                  f"({mention_count(finding)}/{plan['videos_analyzed']} reviews)")
         return
 
     number = args.finding
@@ -141,6 +149,7 @@ def jira_mcp_command(args):
 
     prompt = build_jira_mcp_prompt(
         plan["product"], findings[number - 1], args.project.strip(), args.issue_type.strip(), args.site,
+        videos_analyzed=plan["videos_analyzed"],
     )
     if not args.codex:
         print(prompt)
@@ -171,6 +180,8 @@ def main(argv=None):
 
     apply = commands.add_parser("apply", help="Create Jira issues from a saved plan.")
     apply.add_argument("--plan", type=Path, default=Path("out/plan.json"))
+    apply.add_argument("--retry-unconfirmed", metavar="FINDING_ID",
+                       help="Retry one uncertain create after checking Jira and stopping any other apply runs.")
     apply.set_defaults(handler=apply_command)
 
     jira_mcp = commands.add_parser("jira-mcp", help="Prepare one Jira issue through Atlassian Rovo MCP.")
@@ -188,7 +199,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.handler(args) or 0
-    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+    except (RuntimeError, ValueError, OSError, sqlite3.OperationalError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 

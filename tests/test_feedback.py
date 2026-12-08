@@ -2,17 +2,20 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from email.message import Message
+from io import BytesIO, StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from youtube_feedback_agent.apify_source import fetch_reviews
 from youtube_feedback_agent.cli import DemoExtractor, main
 from youtube_feedback_agent.extract import OpenAIExtractor
-from youtube_feedback_agent.http import ApiError
+from youtube_feedback_agent.http import ApiError, request_json
 from youtube_feedback_agent.jira import JiraClient, apply_plan
-from youtube_feedback_agent.workflow import build_plan
+from youtube_feedback_agent.workflow import build_plan, validate_plan
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -34,6 +37,7 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(plan["videos_analyzed"], 2)
             self.assertEqual(plan["skipped"][0]["reason"], "NO_CAPTIONS")
             self.assertEqual(len(plan["findings"]), 2)
+            self.assertEqual([finding["mentions"] for finding in plan["findings"]], [2, 1])
             self.assertEqual([item["start_seconds"] for item in plan["findings"][0]["evidence"]],
                              [28.4, 113.2])
             with patch("youtube_feedback_agent.cli.JiraClient") as jira_client:
@@ -55,7 +59,7 @@ class FeedbackTests(unittest.TestCase):
 
         plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
 
-        self.assertEqual([item["kind"] for item in plan["findings"]], ["complaint", "feature_request"])
+        self.assertEqual([item["kind"] for item in plan["findings"]], ["bug", "feature_request"])
         self.assertEqual([[source["start_seconds"] for source in item["evidence"]]
                           for item in plan["findings"]], [[28.4, 113.2], [75.1]])
 
@@ -78,7 +82,7 @@ class FeedbackTests(unittest.TestCase):
         complaint = fixture["extractions"]["demoVideo01"][0]
         complaint["evidence_ids"] = [2, 0, 2]
         fixture["extractions"]["demoVideo01"].append({**complaint, "evidence_ids": [2]})
-        fixture["groups"] = [[0, 2, 3], [1]]
+        fixture["groups"] = [[1], [0, 2, 3]]
 
         plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
 
@@ -99,32 +103,46 @@ class FeedbackTests(unittest.TestCase):
 
     @patch("youtube_feedback_agent.apify_source.run_actor")
     def test_apify_shared_limit_is_applied_before_requesting_transcripts(self, run):
+        def listed(video_id, query, languages):
+            return {"status": "listed", "videoId": video_id, "availableLanguages": languages,
+                    "source": {"input": query}}
+
+        review, problems = "Example Notes review", "Example Notes complaints"
         candidates = [
-            {"status": "listed", "videoId": "demoVideo01"},
-            {"status": "listed", "videoId": "demoVideo01"},
-            {"status": "error", "videoId": "demoVideo02"},
-            {"status": "listed", "videoId": "demoVideo03"},
-            {"status": "listed", "videoId": "demoVideo04"},
+            listed("demoVideo01", review, []),
+            listed("demoVideo02", review, ["fr"]),
+            listed("demoVideo03", review, ["en"]),
+            listed("demoVideo05", review, ["en"]),
+            listed("demoVideo03", problems, ["en"]),
+            listed("demoVideo04", problems, ["de"]),
+            {"status": "error", "input": problems, "error": {"code": "UPSTREAM_ERROR"}},
         ]
-        config = {"search_queries": ["Example Notes review", "Example Notes complaints"],
-                  "max_videos_per_query": 5, "languages": ["en"]}
+        config = {"search_queries": [review, problems], "max_videos_per_query": 5, "languages": ["en", "de"]}
         run.side_effect = [candidates, []]
-        fetch_reviews(config, "token", max_videos=2)
+        skipped = fetch_reviews(config, "token", max_videos=2)
         discovery, extraction = [call.args for call in run.call_args_list]
         self.assertEqual(discovery[0]["searchQueries"], config["search_queries"])
         self.assertTrue(discovery[0]["listOnly"])
-        self.assertEqual(extraction[0]["videos"], ["demoVideo01", "demoVideo03"])
+        self.assertEqual(extraction[0]["videos"], ["demoVideo03", "demoVideo04"])
         self.assertNotIn("searchQueries", extraction[0])
+        self.assertTrue(extraction[0]["strictLanguage"])
         self.assertEqual(extraction[2], 2)
+        self.assertEqual([row["error"]["code"] for row in skipped],
+                         ["NO_CAPTIONS", "LANGUAGE_NOT_AVAILABLE", "UPSTREAM_ERROR"])
 
-    @patch("youtube_feedback_agent.apify_source.run_actor", return_value=[])
-    def test_apify_single_query_uses_one_run_at_the_requested_limit(self, run):
+    @patch("youtube_feedback_agent.apify_source.run_actor")
+    def test_apify_single_query_filters_before_requesting_transcripts(self, run):
         config = {"search_queries": ["Example Notes review"],
                   "max_videos_per_query": 5, "languages": ["en"]}
+        run.side_effect = [[
+            {"status": "listed", "videoId": "demoVideo01", "availableLanguages": []},
+            {"status": "listed", "videoId": "demoVideo02", "availableLanguages": ["en"]},
+        ], []]
         fetch_reviews(config, "token", max_videos=1)
-        run.assert_called_once()
-        body, _, dataset_limit = run.call_args.args
-        self.assertEqual(body["maxVideosPerSource"], 1)
+        discovery, extraction = [call.args for call in run.call_args_list]
+        self.assertEqual(discovery[0]["maxVideosPerSource"], 5)
+        body, _, dataset_limit = extraction
+        self.assertEqual(body["videos"], ["demoVideo02"])
         self.assertEqual(dataset_limit, 1)
         self.assertNotIn("listOnly", body)
 
@@ -139,33 +157,107 @@ class FeedbackTests(unittest.TestCase):
         body = request.call_args.args[3]
         self.assertTrue(body["text"]["format"]["strict"])
         self.assertFalse(body["store"])
+        self.assertTrue(request.call_args.kwargs["retry_429"])
+
+    @patch("youtube_feedback_agent.http.time.sleep")
+    @patch("youtube_feedback_agent.http.build_opener")
+    def test_http_retries_a_rate_limit_once_when_enabled(self, build_opener, sleep):
+        headers = Message()
+        headers["Retry-After"] = "3"
+        url = "https://example.com"
+        opener = build_opener.return_value
+        opener.open.side_effect = [
+            HTTPError(url, 429, "Rate limited", headers, BytesIO()),
+            HTTPError(url, 429, "Rate limited", headers, BytesIO()),
+        ]
+        with self.assertRaisesRegex(ApiError, "HTTP 429"):
+            request_json("POST", url, "test", retry_429=True)
+        self.assertEqual(opener.open.call_count, 2)
+        sleep.assert_called_once_with(3)
 
     @patch("youtube_feedback_agent.jira.request_json")
     def test_jira_payload_uses_timestamped_adf_links(self, request):
         request.return_value = {"key": "TRIAGE-1"}
         jira = JiraClient("https://example.atlassian.net", "TRIAGE", "10001", "a@example.com", "token")
-        finding = sample_plan()["findings"][0]
-        self.assertEqual(jira.create("Example Notes", finding), "TRIAGE-1")
+        plan = sample_plan()
+        finding = plan["findings"][0]
+        self.assertEqual(jira.create("Example Notes", finding, videos_analyzed=plan["videos_analyzed"]), "TRIAGE-1")
         fields = request.call_args.args[3]["fields"]
         self.assertEqual(fields["project"], {"key": "TRIAGE"})
+        self.assertIn(f"yf-{finding['id']}", fields["labels"])
+        self.assertIn("Mentioned in 2 of 2 analyzed reviews.", json.dumps(fields["description"]))
         node = fields["description"]["content"][-1]["content"][0]
         self.assertEqual(node["marks"][0]["attrs"]["href"], "https://www.youtube.com/watch?v=demoVideo02&t=113s")
 
-    def test_apply_creates_one_jira_issue_per_finding(self):
-        jira = Mock()
-        jira.create.side_effect = ["TRIAGE-1", "TRIAGE-2"]
+    @patch("youtube_feedback_agent.jira.request_json")
+    def test_apply_reuses_jql_matches_and_local_publication_keys(self, request):
+        jira = JiraClient("https://example.atlassian.net", "TRIAGE", "10001", "a@example.com", "token")
+        plan = sample_plan()
+        request.side_effect = [{"issues": [{"key": "TRIAGE-1"}]}, {"issues": []}, {"key": "TRIAGE-2"}]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publications.sqlite3"
+            self.assertEqual(list(apply_plan(plan, jira, state_path=path)), ["TRIAGE-1", "TRIAGE-2"])
+            self.assertEqual(list(apply_plan(plan, jira, state_path=path)), ["TRIAGE-1", "TRIAGE-2"])
+
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET", "POST"])
+        url = urlsplit(request.call_args_list[0].args[1])
+        self.assertTrue(url.path.endswith("/search/jql"))
+        self.assertIn(f'yf-{plan["findings"][0]["id"]}', parse_qs(url.query)["jql"][0])
+
+    def test_apply_reconciles_an_unconfirmed_create_without_retrying_it(self):
+        jira = Mock(base="https://example.atlassian.net", project="TRIAGE")
+        jira.find_published.return_value = None
+        jira.create.side_effect = ApiError("timeout")
+        plan = sample_plan()
+        plan["findings"] = plan["findings"][:1]
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publications.sqlite3"
+            with self.assertRaisesRegex(ApiError, "timeout"):
+                list(apply_plan(plan, jira, state_path=path))
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                list(apply_plan(plan, jira, state_path=path))
+            jira.find_published.return_value = "TRIAGE-1"
+            self.assertEqual(list(apply_plan(plan, jira, state_path=path)), ["TRIAGE-1"])
+        jira.create.assert_called_once()
+
+    def test_apply_resumes_after_a_definitive_rejection(self):
+        jira = Mock(base="https://example.atlassian.net", project="TRIAGE")
+        jira.find_published.return_value = None
+        jira.create.side_effect = ["TRIAGE-1", ApiError("bad input", 400), "TRIAGE-2"]
         plan = sample_plan()
 
-        self.assertEqual(list(apply_plan(plan, jira)), ["TRIAGE-1", "TRIAGE-2"])
-        self.assertEqual([call.args[1] for call in jira.create.call_args_list], plan["findings"])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publications.sqlite3"
+            with self.assertRaisesRegex(ApiError, "bad input"):
+                list(apply_plan(plan, jira, state_path=path))
+            self.assertEqual(list(apply_plan(plan, jira, state_path=path)), ["TRIAGE-1", "TRIAGE-2"])
+        self.assertEqual([call.args[1]["id"] for call in jira.create.call_args_list],
+                         [plan["findings"][0]["id"], plan["findings"][1]["id"], plan["findings"][1]["id"]])
 
-    def test_apply_stops_after_a_failed_create(self):
-        jira = Mock()
-        jira.create.side_effect = ApiError("timeout")
+    def test_apply_can_retry_one_uncertain_create_after_explicit_confirmation(self):
+        jira = Mock(base="https://example.atlassian.net", project="TRIAGE")
+        jira.find_published.return_value = None
+        jira.create.side_effect = [ApiError("timeout"), "TRIAGE-1"]
+        plan = sample_plan()
+        plan["findings"] = plan["findings"][:1]
+        finding_id = plan["findings"][0]["id"]
 
-        with self.assertRaisesRegex(ApiError, "timeout"):
-            list(apply_plan(sample_plan(), jira))
-        jira.create.assert_called_once()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "publications.sqlite3"
+            with self.assertRaisesRegex(ApiError, "timeout"):
+                list(apply_plan(plan, jira, state_path=path))
+            self.assertEqual(
+                list(apply_plan(plan, jira, state_path=path, retry_unconfirmed=finding_id)),
+                ["TRIAGE-1"],
+            )
+        self.assertEqual(jira.create.call_count, 2)
+
+    def test_plan_missing_findings_gets_a_clear_validation_error(self):
+        plan = sample_plan()
+        del plan["findings"]
+        with self.assertRaisesRegex(ValueError, "findings array"):
+            validate_plan(plan)
 
     def test_jira_mcp_lists_findings_and_requires_a_selection(self):
         plan = sample_plan()
@@ -177,7 +269,7 @@ class FeedbackTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as output:
                 self.assertEqual(main([*args, "--list"]), 0)
             self.assertEqual(output.getvalue().splitlines(), [
-                f"{number}. [{finding['kind']}] {finding['title']}"
+                f"{number}. [{finding['kind']}] {finding['title']} ({finding['mentions']}/2 reviews)"
                 for number, finding in enumerate(plan["findings"], start=1)
             ])
             with redirect_stderr(StringIO()) as output:
@@ -209,6 +301,7 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(data["destination"], {"site": site, "project": "DEMO",
                                                "issue_type": "Feature Request"})
         self.assertEqual(data["finding"]["title"], finding["title"])
+        self.assertEqual((data["finding"]["mentions"], data["finding"]["videos_analyzed"]), (1, 2))
         self.assertEqual(data["finding"]["evidence"][0]["url"], finding["evidence"][0]["url"])
         self.assertNotIn(plan["findings"][0]["title"], prompt)
         self.assertIn("Wait for explicit approval in a new user message", prompt)

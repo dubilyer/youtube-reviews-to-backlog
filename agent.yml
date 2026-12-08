@@ -4,7 +4,7 @@ version: "0.1.0-draft.1"
 schema_version: "1.1.0"
 description: >-
   Python CLI for product teams. It finds public YouTube reviews with
-  Apify, extracts actionable complaints and feature requests from their
+  Apify, extracts reported bugs, complaints, and feature requests from their
   transcripts, and prepares Jira issues with timestamped links to the evidence.
   The plan command saves the proposed issues. The jira-mcp command hands off
   a selected issue to an interactive Atlassian Rovo MCP client for review

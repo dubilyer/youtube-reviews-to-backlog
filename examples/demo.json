@@ -26,7 +26,7 @@
   "extractions": {
     "demoVideo01": [
       {
-        "kind": "complaint",
+        "kind": "bug",
         "title": "Export fails offline without a useful error",
         "scenario": "Export a project while travelling without an internet connection.",
         "observation": "The export failed and the reviewer could not tell why.",
@@ -42,7 +42,7 @@
     ],
     "demoVideo02": [
       {
-        "kind": "complaint",
+        "kind": "bug",
         "title": "Airplane mode breaks exports without explaining the failure",
         "scenario": "Export notes with airplane mode enabled.",
         "observation": "The export did not produce a file, and the error gave no explanation.",
