@@ -43,6 +43,8 @@ With `--max-videos`, the CLI uses the Actor's `listOnly` mode to find videos wit
 
 Findings are ranked by the number of distinct videos that mention them. Reported defects are classified as `bug`, UX or pricing dissatisfaction as `complaint`, and requests for a change as `feature_request`. Use these categories to pick findings for QA or product triage.
 
+The grouping pass proposes merges. Findings without a valid, unambiguous group remain separate. The CLI reports rejected grouping proposals in the terminal and in the saved plan.
+
 The [Obsidian configuration](examples/obsidian.json) is the working example. The [Cursor and Grok Build comparison](examples/cursor-grok-build.json) is experimental and can return unrelated videos.
 
 Run the Obsidian review search in one click with the [Apify example task](https://apify.com/dubilyer/bulk-youtube-transcripts/examples/youtube-reviews-for-product-feedback).

@@ -103,6 +103,8 @@ def plan_command(args):
     print(f"Analyzing {len(rows)} transcript row(s).", flush=True)
     plan = build_plan(config["product"], rows, extractor, source)
     write_json(args.out, plan)
+    for warning in plan.get("warnings", []):
+        print(f"Warning: {warning}", file=sys.stderr)
     print(f"Analyzed {plan['videos_analyzed']} video(s) and skipped {len(plan['skipped'])}. "
           f"Saved {len(plan['findings'])} finding(s) to {args.out}.")
 

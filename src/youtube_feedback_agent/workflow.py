@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -81,12 +82,25 @@ def normalize_finding(item, video_id, title, segments):
     }
 
 
+def resolve_groups(proposals, finding_count):
+    candidates = []
+    occurrences = Counter()
+    for group in proposals:
+        if not isinstance(group, list) or not group:
+            continue
+        indices = [index for index in group if type(index) is int and 0 <= index < finding_count]
+        occurrences.update(indices)
+        if len(indices) == len(group):
+            candidates.append(indices)
+
+    # Reject every proposal that claims a repeated index, even if another proposal is malformed.
+    accepted = [group for group in candidates if all(occurrences[index] == 1 for index in group)]
+    assigned = {index for group in accepted for index in group}
+    singletons = [[index] for index in range(finding_count) if index not in assigned]
+    return accepted + singletons, len(proposals) - len(accepted)
+
+
 def merge_findings(product, findings, groups):
-    if not isinstance(groups, list) or any(not isinstance(group, list) or not group for group in groups):
-        raise ValueError("Every feedback group must contain at least one finding.")
-    indices = [index for group in groups for index in group]
-    if any(type(index) is not int for index in indices) or sorted(indices) != list(range(len(findings))):
-        raise ValueError("Feedback groups must contain every finding exactly once.")
     merged = {}
     for group in groups:
         by_kind = {}
@@ -139,12 +153,17 @@ def build_plan(product, rows, extractor, source):
     # Keep input order for the finding IDs sent to the grouping pass.
     with ThreadPoolExecutor(max_workers=3) as pool:
         findings = [item for result in pool.map(analyze_transcript, videos) for item in result]
-    groups = [[index] for index in range(len(findings))]
-    if len(findings) > 1:
-        groups = extractor.group(findings)
-    return {"schema_version": 1, "product": product, "source": source,
+    proposals = extractor.group(findings) if len(findings) > 1 else []
+    groups, ignored_groups = resolve_groups(proposals, len(findings))
+    plan = {"schema_version": 1, "product": product, "source": source,
             "videos_analyzed": len(seen), "skipped": skipped,
             "findings": merge_findings(product, findings, groups)}
+    if ignored_groups:
+        plan["warnings"] = [
+            f"Ignored {ignored_groups} invalid or conflicting grouping proposal(s). "
+            "Affected findings were kept separate."
+        ]
+    return plan
 
 
 def validate_plan(plan):

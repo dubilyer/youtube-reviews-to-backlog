@@ -63,6 +63,34 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual([[source["start_seconds"] for source in item["evidence"]]
                           for item in plan["findings"]], [[28.4, 113.2], [75.1]])
 
+    def test_grouping_keeps_findings_the_model_leaves_ungrouped(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        fixture["groups"] = [[0, 2]]
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
+
+        self.assertEqual(plan, sample_plan())
+
+    def test_cli_saves_separate_findings_when_grouping_is_ambiguous(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        fixture["groups"] = [[0, 2], [0, 99]]
+        with tempfile.TemporaryDirectory() as root:
+            demo_path = Path(root) / "fixture.json"
+            plan_path = Path(root) / "plan.json"
+            demo_path.write_text(json.dumps(fixture), encoding="utf-8")
+            with redirect_stderr(StringIO()) as stderr:
+                code = main(["plan", "--config", str(EXAMPLES / "product.json"),
+                             "--demo", str(demo_path), "--out", str(plan_path)])
+            self.assertEqual(code, 0)
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+
+        self.assertEqual([finding["mentions"] for finding in plan["findings"]], [1, 1, 1])
+        self.assertEqual([finding["title"] for finding in plan["findings"]], [
+            finding["title"] for findings in fixture["extractions"].values() for finding in findings
+        ])
+        self.assertIn("Ignored 2", plan["warnings"][0])
+        self.assertIn(plan["warnings"][0], stderr.getvalue())
+
     def test_videos_are_analyzed_concurrently_and_keep_input_order(self):
         fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
         barrier = Barrier(2, timeout=5)
