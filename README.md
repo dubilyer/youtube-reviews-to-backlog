@@ -2,7 +2,7 @@
 
 Find reported bugs, complaints, and feature requests in YouTube reviews, then prepare Jira issues for triage. Each issue links to the evidence and shows how many analyzed reviews mentioned the finding.
 
-I built and maintain the [Bulk YouTube Transcript Scraper](https://apify.com/dubilyer/bulk-youtube-transcripts) that powers this workflow. Try the [YouTube playlist transcript task](https://apify.com/dubilyer/bulk-youtube-transcripts/examples/youtube-playlist-transcripts) in Apify. The companion article is in draft.
+I built and maintain the [Bulk YouTube Transcript Scraper](https://apify.com/dubilyer/bulk-youtube-transcripts) that powers this workflow. Try the [YouTube playlist transcript task](https://apify.com/dubilyer/bulk-youtube-transcripts/examples/youtube-playlist-transcripts) in Apify. Read the companion article: [Turn YouTube reviewers into your free QA and product team](https://medium.com/@edwarddubilyer/turn-youtube-reviewers-into-your-free-qa-and-product-team-91e5b3eca7ee).
 
 ## Try it locally
 
