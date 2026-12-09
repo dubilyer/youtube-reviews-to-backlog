@@ -50,5 +50,5 @@
       }
     ]
   },
-  "groups": [[0, 2], [1]]
+  "groups": [{"issue": "Offline export fails without explaining why", "ids": [0, 2]}]
 }

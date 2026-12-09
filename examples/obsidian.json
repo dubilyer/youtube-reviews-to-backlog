@@ -7,5 +7,10 @@
     "obsidian vs notion"
   ],
   "max_videos_per_query": 5,
-  "languages": ["en"]
+  "languages": ["en"],
+  "component_aliases": {
+    "highlighter": "Highlightr",
+    "highlighter plugin": "Highlightr",
+    "highlightr plugin": "Highlightr"
+  }
 }

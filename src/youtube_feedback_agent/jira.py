@@ -5,7 +5,7 @@ from contextlib import closing
 from urllib.parse import urlencode, urlsplit
 
 from .http import ApiError, request_json
-from .workflow import KIND_LABELS, evidence_url, mention_count, validate_plan
+from .workflow import KIND_LABELS, evidence_url, finding_owner, mention_count, validate_plan
 
 
 def paragraph(text, url=None):
@@ -52,12 +52,15 @@ class JiraClient:
 
     def create(self, product, finding, *, videos_analyzed):
         kind = KIND_LABELS[finding["kind"]]
-        content = [paragraph(f"Product: {product}"), paragraph(f"Feedback: {kind}"),
-                   paragraph(f"Scenario: {finding['scenario']}"),
+        content = [paragraph(f"Product: {product}"), paragraph(f"Feedback: {kind}")]
+        owner = finding_owner(finding)
+        if owner:
+            content.append(paragraph(f"Component: {owner}"))
+        content.extend([paragraph(f"Scenario: {finding['scenario']}"),
                    paragraph(f"Observation: {finding['observation']}"),
                    paragraph(f"Mentioned in {mention_count(finding)} of {videos_analyzed} analyzed reviews."),
                    paragraph("Triage: Can we confirm this behavior or need in the current release?"),
-                   paragraph("Evidence:")]
+                   paragraph("Evidence:")])
         for source in finding["evidence"]:
             seconds = int(source["start_seconds"])
             content.append(paragraph(f"{source['video_title']} ({seconds // 60}:{seconds % 60:02d})",

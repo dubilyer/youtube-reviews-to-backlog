@@ -31,7 +31,7 @@ Copy `examples/product.json` and set the product name and search queries. Export
 youtube-feedback plan --config examples/product.json
 ```
 
-The Apify Actor searches YouTube and retrieves timestamped transcripts. The CLI saves the source dataset to `out/plan.transcripts.json` before analyzing it. The plan lists findings and any skipped videos. `OPENAI_MODEL` defaults to `gpt-4.1-mini`. The model must support Structured Outputs on the Responses API.
+The Apify Actor searches YouTube and retrieves timestamped transcripts. The CLI saves the source dataset to `out/plan.transcripts.json` before analyzing it. The plan lists findings and any skipped videos. `OPENAI_MODEL` (extraction) and `OPENAI_REVIEW_MODEL` (evidence review and grouping) default to `gpt-4.1`. With `gpt-4.1-mini`, extraction missed findings and kept setup mistakes as bugs, and grouping joined findings by broad topic. A cheaper extraction model with the default review model is a reasonable middle ground. Both models must support Structured Outputs on the Responses API.
 
 For a small live test, cap the total number of videos sent for transcript extraction:
 
@@ -43,7 +43,9 @@ With `--max-videos`, the CLI uses the Actor's `listOnly` mode to find videos wit
 
 Findings are ranked by the number of distinct videos that mention them. Reported defects are classified as `bug`, UX or pricing dissatisfaction as `complaint`, and requests for a change as `feature_request`. Use these categories to pick findings for QA or product triage.
 
-The grouping pass proposes merges. Findings without a valid, unambiguous group remain separate. The CLI reports rejected grouping proposals in the terminal and in the saved plan.
+Findings identify the first-party product, a named plugin, or a named integration. Use `component_aliases` in a product configuration to map names from captions to official component names. Candidates at the same transcript segment are one claim and are consolidated before review. Each reviewed candidate receives a keep or reject verdict, a reason, and a reviewed category and owner. Grouping sees the kept findings with shorter excerpts and joins only findings from different videos with the same category and owner; it names each group with one issue title. A proposed group that breaks these rules is ignored with a warning, and its findings stay separate.
+
+The saved plan's `candidate_audit` records every extracted candidate, including rejected candidates and their caption evidence. It records the review decision, duplicate links, and the final finding ID for each candidate that contributes to the result. Jira publication uses the final `findings` array.
 
 The [Obsidian configuration](examples/obsidian.json) is the working example. The [Cursor and Grok Build comparison](examples/cursor-grok-build.json) is experimental and can return unrelated videos.
 
@@ -55,9 +57,11 @@ Reuse the same transcripts when editing the prompt or comparing models:
 youtube-feedback plan --config examples/product.json --transcripts out/plan.transcripts.json --out out/second-plan.json
 ```
 
+Model requests use temperature 0, so reruns on the same transcripts are comparable. If you choose a model that does not accept `temperature`, remove it in `extract.py`.
+
 ## Run from GitHub Actions
 
-Set the repository's Actions secrets `APIFY_TOKEN` and `OPENAI_API_KEY`. You can also set the Actions variable `OPENAI_MODEL` to choose a model.
+Set the repository's Actions secrets `APIFY_TOKEN` and `OPENAI_API_KEY`. You can also set the Actions variables `OPENAI_MODEL` and `OPENAI_REVIEW_MODEL` to choose models.
 
 Open **Actions → Collect YouTube reviews → Run workflow**. Select a product configuration from `examples/` and set a total video cap. The defaults are Obsidian and ten videos. Download the plan JSON from the run's **reviews-backlog** artifact. Publish findings from that plan in a separate interactive session.
 

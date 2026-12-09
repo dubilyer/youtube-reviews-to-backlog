@@ -38,6 +38,7 @@ jobs:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          OPENAI_REVIEW_MODEL: ${{ vars.OPENAI_REVIEW_MODEL }}
           REVIEW_CONFIG: ${{ inputs.config }}
           MAX_VIDEOS: ${{ inputs.max_videos }}
           PYTHONPATH: src

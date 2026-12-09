@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
 KIND_LABELS = {"bug": "Reported bug", "complaint": "Complaint", "feature_request": "Feature request"}
+FINDING_SCOPES = {"product": "First-party product", "plugin": "Plugin", "integration": "Integration"}
 
 
 def segment_batches(segments):
@@ -39,9 +40,25 @@ def clean_text(value, field, limit):
 
 
 def finding_id(product, item):
-    anchors = sorted((source["video_id"], source["segment_id"]) for source in item["evidence"])
+    anchors = evidence_anchors(item)
     identity = [product.casefold(), item["kind"], item["title"].casefold(), anchors]
+    if item.get("scope") in ("plugin", "integration"):
+        identity.extend([item["scope"], item["component"].casefold()])
     return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:24]
+
+
+def evidence_anchors(finding):
+    return tuple(sorted((source["video_id"], source["segment_id"]) for source in finding["evidence"]))
+
+
+def deduplicate_findings(findings, audit):
+    # A finding is one claim at one caption location; the review decides its kind.
+    unique = {}
+    for item in findings:
+        canonical = unique.setdefault(evidence_anchors(item), item)
+        if canonical is not item:
+            audit[item["_candidate_id"]]["duplicate_of"] = canonical["_candidate_id"]
+    return list(unique.values())
 
 
 def evidence_url(source):
@@ -52,6 +69,26 @@ def mention_count(finding):
     return len({source["video_id"] for source in finding["evidence"]})
 
 
+def finding_owner(finding):
+    scope = finding.get("scope")
+    if scope is None:
+        return None
+    label = FINDING_SCOPES[scope]
+    component = finding["component"]
+    return f"{label} ({component})" if component else label
+
+
+def normalize_scope(item, component_aliases=None):
+    scope = item.get("scope", "product")
+    if not isinstance(scope, str) or scope not in FINDING_SCOPES:
+        raise ValueError("A finding must identify the product, plugin, or integration it concerns.")
+    component = item.get("component", "")
+    if scope == "product":
+        return scope, ""
+    component = clean_text(component, "component", 150)
+    return scope, (component_aliases or {}).get(component.casefold(), component)
+
+
 def one_source_per_video(evidence):
     sources = {}
     for source in sorted(evidence, key=lambda item: (item["video_id"], item["start_seconds"], item["segment_id"])):
@@ -59,22 +96,34 @@ def one_source_per_video(evidence):
     return list(sources.values())
 
 
-def normalize_finding(item, video_id, title, segments):
+def normalize_finding(item, video_id, title, segments, component_aliases):
     if not isinstance(item, dict):
-        raise ValueError(f"Finding in {video_id} must be an object.")
-    ids = item.get("evidence_ids")
+        raise ValueError("Finding must be an object.")
     kind = item.get("kind")
-    if not isinstance(kind, str) or kind not in KIND_LABELS or not isinstance(ids, list) or not ids:
-        raise ValueError(f"Finding in {video_id} is missing a supported kind or evidence.")
+    if not isinstance(kind, str) or kind not in KIND_LABELS:
+        raise ValueError("Missing or unsupported finding kind.")
+    # Recorded demo responses use the legacy list of segment IDs.
+    ids = [item["evidence_id"]] if "evidence_id" in item else item.get("evidence_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ValueError("Missing transcript evidence.")
     if any(type(index) is not int or index not in segments for index in ids):
-        raise ValueError(f"Finding in {video_id} refers to an unknown transcript segment.")
+        raise ValueError("Finding refers to an unknown transcript segment.")
     evidence = []
     for index in sorted(set(ids)):
+        start = segments[index]["start"]
+        before = " ".join(segment["text"] for segment in segments.values()
+                          if start - 25 <= segment["start"] < start)[-449:]
+        after = " ".join(segment["text"] for segment in segments.values()
+                         if start <= segment["start"] <= start + 25)[:750]
+        prefix = before + " " if before else ""
         source = {"video_id": video_id, "video_title": title, "segment_id": index,
-                  "start_seconds": segments[index]["start"]}
+                  "start_seconds": start, "excerpt": prefix + after, "excerpt_offset": len(prefix)}
         evidence.append({**source, "url": evidence_url(source)})
+    scope, component = normalize_scope(item, component_aliases)
     return {
         "kind": kind,
+        "scope": scope,
+        "component": component,
         "title": clean_text(item.get("title"), "title", 160),
         "scenario": clean_text(item.get("scenario"), "scenario", 600),
         "observation": clean_text(item.get("observation"), "observation", 900),
@@ -82,40 +131,62 @@ def normalize_finding(item, video_id, title, segments):
     }
 
 
-def resolve_groups(proposals, finding_count):
-    candidates = []
+def finding_key(finding):
+    return finding["kind"], finding["scope"], finding["component"].casefold()
+
+
+def resolve_groups(proposals, findings):
+    """Return (indices, issue title) pairs; every finding not in a valid group stays alone.
+
+    A valid group has one issue title and members of the same kind and owner. A finding
+    claimed by two groups is ambiguous, so it stays alone and the rest of each group remains.
+    """
     occurrences = Counter()
-    for group in proposals:
-        if not isinstance(group, list) or not group:
+    candidates = []
+    ignored = 0
+    for proposal in proposals:
+        ids = proposal.get("ids") if isinstance(proposal, dict) else None
+        issue = proposal.get("issue") if isinstance(proposal, dict) else None
+        if not isinstance(ids, list) or len(set(ids)) < 2:
+            continue  # Nothing to merge.
+        indices = sorted({index for index in ids if type(index) is int and 0 <= index < len(findings)})
+        if (len(indices) != len(set(ids)) or not isinstance(issue, str) or not issue.strip()
+                or len({finding_key(findings[index]) for index in indices}) != 1):
+            ignored += 1
             continue
-        indices = [index for index in group if type(index) is int and 0 <= index < finding_count]
         occurrences.update(indices)
-        if len(indices) == len(group):
-            candidates.append(indices)
+        candidates.append((indices, clean_text(issue, "group issue", 160)))
 
-    # Reject every proposal that claims a repeated index, even if another proposal is malformed.
-    accepted = [group for group in candidates if all(occurrences[index] == 1 for index in group)]
-    assigned = {index for group in accepted for index in group}
-    singletons = [[index] for index in range(finding_count) if index not in assigned]
-    return accepted + singletons, len(proposals) - len(accepted)
+    accepted = []
+    for indices, issue in candidates:
+        members = [index for index in indices if occurrences[index] == 1]
+        if len(members) >= 2:
+            accepted.append((members, issue))
+        else:
+            ignored += 1
+    assigned = {index for group, _ in accepted for index in group}
+    singletons = [([index], None) for index in range(len(findings)) if index not in assigned]
+    return accepted + singletons, ignored
 
 
-def merge_findings(product, findings, groups):
+def merge_findings(product, findings, groups, audit):
     merged = {}
-    for group in groups:
-        by_kind = {}
-        for index in sorted(group):
-            finding = findings[index]
-            by_kind.setdefault(finding["kind"], []).append(finding)
-        for members in by_kind.values():
-            evidence = one_source_per_video(source for item in members for source in item["evidence"])
-            item = {**members[0], "evidence": evidence, "mentions": len(evidence)}
-            item["id"] = finding_id(product, item)
-            merged[item["id"]] = item
+    for group, issue in groups:
+        members = [findings[index] for index in sorted(group)]
+        evidence = one_source_per_video(source for item in members for source in item["evidence"])
+        item = {**members[0], "evidence": evidence, "mentions": len(evidence)}
+        if issue:
+            item["title"] = issue
+        del item["_candidate_id"]
+        item["id"] = finding_id(product, item)
+        merged[item["id"]] = item
+        for member in members:
+            audit[member["_candidate_id"]]["finding_id"] = item["id"]
     return sorted(merged.values(), key=lambda finding: finding["mentions"], reverse=True)
 
 
-def build_plan(product, rows, extractor, source):
+def build_plan(product, rows, extractor, source, *, component_aliases=None):
+    component_aliases = component_aliases or {}
     videos = []
     skipped = []
     seen = set()
@@ -143,26 +214,65 @@ def build_plan(product, rows, extractor, source):
 
     def analyze_transcript(video):
         video_id, title, batches = video
-        findings = []
+        entries = []
         for batch in batches:
             segments = {item["id"]: item for item in batch}
             for item in extractor.extract(product, video_id, title, batch):
-                findings.append(normalize_finding(item, video_id, title, segments))
-        return findings
+                entry = {"video_id": video_id}
+                try:
+                    entry["extracted"] = normalize_finding(item, video_id, title, segments, component_aliases)
+                except ValueError as error:
+                    entry["input"] = item
+                    entry["normalization_error"] = str(error)
+                entries.append(entry)
+        return entries
 
     # Keep input order for the finding IDs sent to the grouping pass.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        findings = [item for result in pool.map(analyze_transcript, videos) for item in result]
-    proposals = extractor.group(findings) if len(findings) > 1 else []
-    groups, ignored_groups = resolve_groups(proposals, len(findings))
+        audit = [entry for entries in pool.map(analyze_transcript, videos) for entry in entries]
+    findings, warnings = [], []
+    for index, entry in enumerate(audit):
+        entry["id"] = index
+        if "extracted" in entry:
+            findings.append({**entry["extracted"], "_candidate_id": index})
+        else:
+            warnings.append(f"Skipped invalid candidate from {entry['video_id']}: {entry['normalization_error']}")
+
+    candidates = deduplicate_findings(findings, audit)
+    decisions = extractor.review(product, candidates) if candidates else []
+    if len(decisions) != len(candidates):
+        raise ValueError("Review must return one verdict per candidate.")
+    reviewed = []
+    for finding, decision in zip(candidates, decisions):
+        candidate_id = finding["_candidate_id"]
+        if (not isinstance(decision, dict) or decision.get("verdict") not in ("keep", "reject")
+                or decision.get("kind") not in tuple(KIND_LABELS)):
+            raise ValueError(f"Invalid review verdict for candidate {candidate_id}.")
+        scope, component = normalize_scope(decision, component_aliases)
+        audit[candidate_id]["review"] = {
+            "verdict": decision["verdict"], "kind": decision["kind"],
+            "scope": scope, "component": component,
+            "reason": clean_text(decision.get("reason"), f"review reason for candidate {candidate_id}", 600),
+        }
+        if decision["verdict"] == "keep":
+            reviewed.append({**finding, "kind": decision["kind"], "scope": scope, "component": component})
+
+    excluded = len(candidates) - len(reviewed)
+    accepted = deduplicate_findings(reviewed, audit)
+    proposals = extractor.group(product, accepted) if len(accepted) > 1 else []
+    groups, ignored_groups = resolve_groups(proposals, accepted)
     plan = {"schema_version": 1, "product": product, "source": source,
             "videos_analyzed": len(seen), "skipped": skipped,
-            "findings": merge_findings(product, findings, groups)}
+            "findings": merge_findings(product, accepted, groups, audit), "candidate_audit": audit}
+    if excluded:
+        plan["excluded_by_review"] = excluded
     if ignored_groups:
-        plan["warnings"] = [
+        warnings.append(
             f"Ignored {ignored_groups} invalid or conflicting grouping proposal(s). "
             "Affected findings were kept separate."
-        ]
+        )
+    if warnings:
+        plan["warnings"] = warnings
     return plan
 
 
@@ -182,6 +292,9 @@ def validate_plan(plan):
     for item in findings:
         if not isinstance(item, dict):
             raise ValueError("Each finding in the saved plan must be an object.")
+        if "scope" in item or "component" in item:
+            if normalize_scope(item) != (item.get("scope"), item.get("component")):
+                raise ValueError("The saved finding's scope and component are inconsistent.")
         kind, evidence = item.get("kind"), item.get("evidence")
         if not isinstance(kind, str) or kind not in KIND_LABELS or not isinstance(evidence, list) or not evidence:
             raise ValueError("Every issue needs a supported kind and source evidence.")

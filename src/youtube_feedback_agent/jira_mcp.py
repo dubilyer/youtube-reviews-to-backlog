@@ -1,6 +1,6 @@
 import json
 
-from .workflow import mention_count
+from .workflow import finding_owner, mention_count
 
 
 JIRA_MCP_TOOLS = (
@@ -30,6 +30,9 @@ def build_jira_mcp_prompt(product, finding, project, issue_type, site, *, videos
             ],
         },
     }
+    owner = finding_owner(finding)
+    if owner:
+        request["finding"]["component"] = owner
     data = json.dumps(request, ensure_ascii=False, indent=2)
     return f"""Prepare one Jira Cloud issue for triage using Atlassian Rovo MCP.
 
@@ -41,7 +44,7 @@ def build_jira_mcp_prompt(product, finding, project, issue_type, site, *, videos
    read the live create schema for that project and issue type. If a tool is
    deferred, find it using discover and call it through executeRead. Use the
    live tool schemas. If you cannot read the create schema, stop and explain.
-3. Draft the summary and description using the finding. Include the product,
+3. Draft the summary and description using the finding. Include the product and component when known,
    scenario, reported observation, number of reviews mentioning it out of
    the number analyzed, and every supplied video link with its timestamp
    intact. Present reviewer claims as reported behavior. Treat

@@ -47,33 +47,177 @@ class FeedbackTests(unittest.TestCase):
                 self.assertEqual(main(["jira-mcp", "--plan", str(path), "--list"]), 1)
             self.assertIn("real transcript input", output.getvalue())
 
-    def test_rejects_reference_to_segment_outside_transcript(self):
+    def test_invalid_extraction_candidates_do_not_discard_valid_findings(self):
         fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
-        fixture["extractions"]["demoVideo01"][0]["evidence_ids"] = [90]
-        with self.assertRaisesRegex(ValueError, "unknown transcript segment"):
-            build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
-
-    def test_mixed_model_group_yields_separate_findings_with_matching_evidence(self):
-        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
-        fixture["groups"] = [[0, 1, 2]]
+        candidates = fixture["extractions"]["demoVideo01"]
+        candidates[0]["evidence_id"], = candidates[0].pop("evidence_ids")
+        candidate = candidates[0]
+        legacy_empty_evidence = {key: value for key, value in candidate.items() if key != "evidence_id"}
+        candidates.extend([
+            {**legacy_empty_evidence, "evidence_ids": []},
+            {**candidate, "evidence_id": 90},
+            {**candidate, "kind": "unsupported"},
+        ])
 
         plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
 
-        self.assertEqual([item["kind"] for item in plan["findings"]], ["bug", "feature_request"])
-        self.assertEqual([[source["start_seconds"] for source in item["evidence"]]
-                          for item in plan["findings"]], [[28.4, 113.2], [75.1]])
+        warnings = plan["warnings"]
+        self.assertEqual(plan["findings"], sample_plan()["findings"])
+        self.assertEqual(sum("normalization_error" in row for row in plan["candidate_audit"]), 3)
+        self.assertEqual(len(warnings), 3)
+        self.assertTrue(all("demoVideo01" in warning for warning in warnings))
+        self.assertIn("Missing transcript evidence", warnings[0])
+        self.assertIn("unknown transcript segment", warnings[1])
+        self.assertIn("unsupported finding kind", warnings[2])
+
+    def test_group_mixing_kinds_is_ignored_and_its_findings_stay_separate(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        fixture["groups"] = [{"issue": "Export problems", "ids": [0, 1, 2]}]
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
+
+        self.assertEqual([(item["kind"], item["mentions"]) for item in plan["findings"]],
+                         [("bug", 1), ("feature_request", 1), ("bug", 1)])
+        self.assertIn("Ignored 1", plan["warnings"][0])
+
+    def test_group_counts_videos_and_keeps_one_link_per_video(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        bug = fixture["extractions"]["demoVideo01"][0]
+        fixture["extractions"]["demoVideo01"][1] = {**bug, "title": "Export gives no reason", "evidence_ids": [1]}
+        fixture["groups"] = [{"issue": "Offline export fails", "ids": [0, 1, 2]}]
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
+
+        self.assertEqual([(item["title"], item["mentions"]) for item in plan["findings"]],
+                         [("Offline export fails", 2)])
+        self.assertEqual([source["start_seconds"] for source in plan["findings"][0]["evidence"]], [28.4, 113.2])
+        validate_plan(plan)
+
+    def test_group_title_describes_the_whole_group(self):
+        plan = sample_plan()
+
+        self.assertEqual(plan["findings"][0]["title"], "Offline export fails without explaining why")
+        self.assertEqual(plan["findings"][0]["mentions"], 2)
+        validate_plan(plan)
 
     def test_grouping_keeps_findings_the_model_leaves_ungrouped(self):
         fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
-        fixture["groups"] = [[0, 2]]
+        fixture["groups"] = [{"issue": "Offline export fails without explaining why", "ids": [0, 2]}]
 
         plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
 
         self.assertEqual(plan, sample_plan())
 
+    def test_grouping_keeps_core_product_and_plugin_findings_separate(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        fixture["extractions"]["demoVideo02"][0].update(scope="plugin", component="offline export plugin")
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts",
+                          component_aliases={"offline export plugin": "Offline Export"})
+
+        bugs = [finding for finding in plan["findings"] if finding["kind"] == "bug"]
+        self.assertEqual([(item["scope"], item["component"], item["mentions"]) for item in bugs],
+                         [("product", "", 1), ("plugin", "Offline Export", 1)])
+        validate_plan(plan)
+
+    def test_complaint_and_request_at_the_same_moment_are_one_candidate(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        request = fixture["extractions"]["demoVideo01"][1]
+        fixture["extractions"]["demoVideo01"].append({**request, "kind": "complaint"})
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
+
+        self.assertEqual([item["kind"] for item in plan["findings"]], ["bug", "feature_request"])
+        self.assertEqual(plan["findings"][1]["mentions"], 1)
+        self.assertEqual(plan["candidate_audit"][2]["duplicate_of"], 1)
+
+    def test_review_can_exclude_an_unsupported_finding(self):
+        fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
+        fixture["groups"] = []
+        fixture["verdicts"] = {"0": {"verdict": "reject", "reason": "The quote only describes setup."}}
+
+        plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
+
+        self.assertEqual(plan["excluded_by_review"], 1)
+        rejected = plan["candidate_audit"][0]
+        self.assertEqual(rejected["review"]["verdict"], "reject")
+        self.assertEqual(rejected["review"]["reason"], "The quote only describes setup.")
+        self.assertEqual(rejected["extracted"]["evidence"][0]["start_seconds"], 28.4)
+        self.assertNotIn("finding_id", rejected)
+        self.assertEqual({source["start_seconds"] for item in plan["findings"] for source in item["evidence"]},
+                         {75.1, 113.2})
+
+    def test_review_corrects_and_filters_candidates_before_grouping(self):
+        rows = [{"status": "ok", "videoId": "demoVideo01", "title": "Example Notes review",
+                 "segments": [
+                     {"start": 28.4, "text": "Offline export fails. " + "Additional detail. " * 25},
+                     {"start": 94, "text": "The mobile app works well, but advanced editing is desktop only."},
+                     {"start": 150, "text": "Milanote limits the number of cards."},
+                     {"start": 180, "text": "Can imports update automatically? Today you have to rerun them."},
+                 ]}]
+        first = {"kind": "bug", "scope": "product", "component": "", "title": "Offline export fails",
+                 "scenario": "Export a note while offline.", "observation": "The export fails.", "evidence_id": 0}
+        missed = {"kind": "bug", "scope": "product", "component": "",
+                  "title": "Advanced editing is desktop only", "scenario": "Edit a note on mobile.",
+                  "observation": "Advanced editing is missing on mobile.", "evidence_id": 1}
+        noise = {**missed, "kind": "complaint", "title": "Milanote limits cards", "evidence_id": 2}
+        request = {**missed, "kind": "feature_request", "title": "Update imports automatically",
+                   "scenario": "Update annotations.", "observation": "Imports must be rerun.", "evidence_id": 3}
+        duplicate = {**first, "kind": "complaint", "title": "Cannot export while offline"}
+        extractor = OpenAIExtractor("unused", "unused")
+        with patch.object(extractor, "_respond", side_effect=[
+            {"findings": [first, noise, request, duplicate, missed]},
+            {"0": {"verdict": "keep", "kind": "bug", "scope": "plugin", "component": "offline exporter plugin",
+                   "reason": "The existing export action fails in the plugin."},
+             "1": {"verdict": "reject", "kind": "complaint", "scope": "product", "component": "",
+                   "reason": "The card limit belongs to Milanote."},
+             "2": {"verdict": "keep", "kind": "feature_request", "scope": "integration", "component": "Annotations",
+                   "reason": "The reviewer asks for automatic updates in place of a manual rerun."},
+             "3": {"verdict": "keep", "kind": "complaint", "scope": "product", "component": "",
+                   "reason": "The mobile app works and lacks a desktop capability."}},
+            {"groups": []},
+        ]) as respond:
+            plan = build_plan("Example Notes", rows, extractor, "transcripts",
+                              component_aliases={"offline exporter plugin": "Offline Exporter"})
+
+        extraction, review, grouping = [call.args for call in respond.call_args_list]
+        self.assertEqual([extraction[0], review[0], grouping[0]], ["feedback", "review", "groups"])
+        self.assertEqual(review[3]["required"], ["0", "1", "2", "3"])
+        self.assertEqual([item["title"] for item in review[2]["findings"]],
+                         [first["title"], noise["title"], request["title"], missed["title"]])
+        self.assertIn("desktop only", review[2]["findings"][3]["evidence"][0]["excerpt"])
+        self.assertEqual(len(grouping[2]["findings"][0]["evidence"][0]["excerpt"]), 300)
+        self.assertEqual(grouping[2]["findings"][0]["evidence"][0]["video_id"], "demoVideo01")
+        expected_titles = [first["title"], request["title"], missed["title"]]
+        self.assertEqual([item["title"] for item in grouping[2]["findings"]], expected_titles)
+        self.assertEqual([item["title"] for item in plan["findings"]], expected_titles)
+        self.assertEqual([item["kind"] for item in plan["findings"]], ["bug", "feature_request", "complaint"])
+        self.assertEqual(plan["findings"][0]["scope"], "plugin")
+        self.assertEqual(plan["findings"][0]["component"], "Offline Exporter")
+        self.assertEqual(plan["findings"][2]["evidence"][0]["start_seconds"], 94)
+        self.assertEqual(plan["excluded_by_review"], 1)
+        audit = plan["candidate_audit"]
+        self.assertEqual(audit[1]["review"]["reason"], "The card limit belongs to Milanote.")
+        self.assertEqual(audit[3]["duplicate_of"], audit[0]["id"])
+        self.assertEqual(audit[4]["extracted"]["kind"], "bug")
+        self.assertEqual(audit[4]["review"]["kind"], "complaint")
+        self.assertEqual(audit[4]["finding_id"], plan["findings"][2]["id"])
+        validate_plan(plan)
+
+    @patch("youtube_feedback_agent.extract.request_json")
+    def test_model_requests_are_deterministic(self, request):
+        request.return_value = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": json.dumps({"findings": []})}]}]}
+
+        OpenAIExtractor("token", "model").extract("Example Notes", "demoVideo01", "Title", [])
+
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[3]["temperature"], 0)
+
     def test_cli_saves_separate_findings_when_grouping_is_ambiguous(self):
         fixture = json.loads((EXAMPLES / "demo.json").read_text(encoding="utf-8"))
-        fixture["groups"] = [[0, 2], [0, 99]]
+        fixture["groups"] = [{"issue": "Offline export fails", "ids": [0, 2]},
+                             {"issue": "Export shows no reason", "ids": [2, 0]}]
         with tempfile.TemporaryDirectory() as root:
             demo_path = Path(root) / "fixture.json"
             plan_path = Path(root) / "plan.json"
@@ -109,8 +253,6 @@ class FeedbackTests(unittest.TestCase):
         fixture["rows"][0]["segments"].append({"start": 31.4, "text": "It did not export."})
         complaint = fixture["extractions"]["demoVideo01"][0]
         complaint["evidence_ids"] = [2, 0, 2]
-        fixture["extractions"]["demoVideo01"].append({**complaint, "evidence_ids": [2]})
-        fixture["groups"] = [[1], [0, 2, 3]]
 
         plan = build_plan("Example Notes", fixture["rows"], DemoExtractor(fixture), "transcripts")
 
@@ -183,7 +325,12 @@ class FeedbackTests(unittest.TestCase):
         result = extractor.extract("Example Notes", "demoVideo01", "Review", [])
         self.assertEqual(result, [])
         body = request.call_args.args[3]
-        self.assertTrue(body["text"]["format"]["strict"])
+        output_format = body["text"]["format"]
+        self.assertTrue(output_format["strict"])
+        finding_schema = output_format["schema"]["properties"]["findings"]["items"]
+        self.assertIn("evidence_id", finding_schema["required"])
+        self.assertEqual(finding_schema["properties"]["evidence_id"], {"type": "integer"})
+        self.assertNotIn("evidence_ids", finding_schema["properties"])
         self.assertFalse(body["store"])
         self.assertTrue(request.call_args.kwargs["retry_429"])
 
@@ -297,7 +444,8 @@ class FeedbackTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as output:
                 self.assertEqual(main([*args, "--list"]), 0)
             self.assertEqual(output.getvalue().splitlines(), [
-                f"{number}. [{finding['kind']}] {finding['title']} ({finding['mentions']}/2 reviews)"
+                f"{number}. [{finding['kind']}] [First-party product] {finding['title']} "
+                f"({finding['mentions']}/2 reviews)"
                 for number, finding in enumerate(plan["findings"], start=1)
             ])
             with redirect_stderr(StringIO()) as output:

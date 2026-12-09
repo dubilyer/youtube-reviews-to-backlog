@@ -12,7 +12,7 @@ from .apify_source import fetch_reviews
 from .extract import OpenAIExtractor
 from .jira import JiraClient, apply_plan
 from .jira_mcp import JIRA_MCP_TOOLS, build_jira_mcp_prompt
-from .workflow import build_plan, clean_text, mention_count, validate_plan
+from .workflow import build_plan, clean_text, finding_owner, mention_count, validate_plan
 
 
 class DemoExtractor:
@@ -25,8 +25,16 @@ class DemoExtractor:
             raise ValueError(f"The demo fixture must provide a findings array for {video_id}.")
         return findings
 
-    def group(self, findings):
+    def group(self, product, findings):
         return self.fixture["groups"]
+
+    def review(self, product, findings):
+        decisions = self.fixture.get("verdicts", {})
+        return [{
+            "verdict": "keep", "kind": finding["kind"], "scope": finding["scope"],
+            "component": finding["component"], "reason": "Recorded demo verdict.",
+            **decisions.get(str(index), {}),
+        } for index, finding in enumerate(findings)]
 
 
 def read_json(path):
@@ -70,6 +78,13 @@ def load_config(path):
     limit = config["max_videos_per_query"]
     if type(limit) is not int or limit < 1 or limit * len(config["search_queries"]) > 50:
         raise ValueError("The maximum across all search queries must be between 1 and 50 videos.")
+    aliases = config.get("component_aliases", {})
+    if not isinstance(aliases, dict):
+        raise ValueError("component_aliases must map names to canonical component names.")
+    config["component_aliases"] = {
+        clean_text(alias, "component alias", 150).casefold(): clean_text(name, "component name", 150)
+        for alias, name in aliases.items()
+    }
     return config
 
 
@@ -87,7 +102,8 @@ def plan_command(args):
             raise ValueError("The demo fixture must contain rows, extractions, and groups.")
         rows, extractor, source = fixture["rows"], DemoExtractor(fixture), "demo"
     else:
-        extractor = OpenAIExtractor(env("OPENAI_API_KEY"), os.environ.get("OPENAI_MODEL") or "gpt-4.1-mini")
+        extractor = OpenAIExtractor(env("OPENAI_API_KEY"), os.environ.get("OPENAI_MODEL") or "gpt-4.1",
+                                    os.environ.get("OPENAI_REVIEW_MODEL") or "gpt-4.1")
         if args.transcripts:
             rows, source = read_json(args.transcripts), "transcripts"
         else:
@@ -101,10 +117,13 @@ def plan_command(args):
         write_json(transcripts, rows)
         print(f"Saved Apify transcripts to {transcripts}.", flush=True)
     print(f"Analyzing {len(rows)} transcript row(s).", flush=True)
-    plan = build_plan(config["product"], rows, extractor, source)
+    plan = build_plan(config["product"], rows, extractor, source, component_aliases=config["component_aliases"])
     write_json(args.out, plan)
     for warning in plan.get("warnings", []):
         print(f"Warning: {warning}", file=sys.stderr)
+    if plan.get("excluded_by_review"):
+        print(f"Evidence review excluded {plan['excluded_by_review']} finding(s). "
+              "See candidate_audit in the saved plan for the decisions and reasons.")
     print(f"Analyzed {plan['videos_analyzed']} video(s) and skipped {len(plan['skipped'])}. "
           f"Saved {len(plan['findings'])} finding(s) to {args.out}.")
 
@@ -135,7 +154,9 @@ def jira_mcp_command(args):
         return
     if args.list:
         for number, finding in enumerate(findings, start=1):
-            print(f"{number}. [{finding['kind']}] {finding['title']} "
+            owner = finding_owner(finding)
+            area = f" [{owner}]" if owner else ""
+            print(f"{number}. [{finding['kind']}]{area} {finding['title']} "
                   f"({mention_count(finding)}/{plan['videos_analyzed']} reviews)")
         return
 
